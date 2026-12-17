@@ -69,6 +69,7 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     let stop = Arc::new(AtomicBool::new(false));
+    let reopened = Arc::new(AtomicBool::new(false));
     let result = eframe::run_native(
         concat!("Ringboard v", env!("CARGO_PKG_VERSION")),
         eframe::NativeOptions {
@@ -140,6 +141,7 @@ fn main() -> Result<(), eframe::Error> {
             thread::spawn({
                 let ctx = cc.egui_ctx.clone();
                 let stop = stop.clone();
+                let reopened = reopened.clone();
                 move || {
                     ctx.send_viewport_cmd(ViewportCommand::Icon(Some(
                         eframe::icon_data::from_png_bytes(include_bytes!("../logo.jpeg"))
@@ -149,6 +151,7 @@ fn main() -> Result<(), eframe::Error> {
 
                     if daemon
                         && let Err(e) = maintain_single_instance(&stop, startup_token, || {
+                            reopened.store(true, Ordering::Relaxed);
                             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(ViewportCommand::Focus);
                         })
@@ -166,6 +169,7 @@ fn main() -> Result<(), eframe::Error> {
                 command_sender,
                 response_receiver,
                 daemon,
+                reopened,
             )))
         }),
     );
@@ -187,6 +191,8 @@ struct App {
 
     state: State,
     daemon: bool,
+    hidden: bool,
+    reopened: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -246,7 +252,12 @@ impl Default for UriBuf {
 }
 
 impl App {
-    fn start(requests: Sender<Command>, responses: Receiver<Message>, daemon: bool) -> Self {
+    fn start(
+        requests: Sender<Command>,
+        responses: Receiver<Message>,
+        daemon: bool,
+        reopened: Arc<AtomicBool>,
+    ) -> Self {
         let mut state = State::default();
         state.ui.skip_first_focus = true;
         Self {
@@ -262,6 +273,8 @@ impl App {
                         .is_none_or(|de| !de.eq_ignore_ascii_case("i3"))
                 }
                 && daemon,
+            hidden: false,
+            reopened,
         }
     }
 }
@@ -374,6 +387,13 @@ impl eframe::App for App {
         for message in self.responses.try_iter() {
             handle_message(message, &mut self.state, ui);
         }
+        // Focus changes around hiding the window can trigger a refresh right away instead
+        // of when the window is shown again, so discard whatever was loaded back then.
+        if self.reopened.swap(false, Ordering::Relaxed) && self.hidden {
+            self.hidden = false;
+            self.state = State::default();
+            let _ = self.requests.send(Command::LoadFirstPage);
+        }
 
         let up_pressed =
             ui.input_mut(|i| i.key_pressed(Key::ArrowUp) || i.consume_key(Modifiers::CTRL, Key::K));
@@ -411,6 +431,7 @@ impl eframe::App for App {
             ui.send_viewport_cmd(ViewportCommand::Visible(false));
 
             self.state = State::default();
+            self.hidden = true;
             ui.forget_all_images();
         }
     }
